@@ -1,0 +1,30 @@
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!terraform.tfvars.example
+crash.log
+crash.*.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+.terraformrc
+terraform.rc
+
+# .terraform.lock.hcl NO va aca -- ese SI se versiona (lo dice el propio
+# Terraform al hacer init: garantiza que todos usen la misma version de provider)
+
+# Zips que genera Terraform en cada apply (se regeneran solos)
+build/
+
+# Dependencias descargadas con pip para el Layer (se regeneran con el
+# pip install --platform manylinux2014_x86_64 ... que ya corriste)
+lambda_layer/python/
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
