@@ -66,8 +66,16 @@ def _armar_registro(user_id, bucket, key, response):
     doc = response["ExpenseDocuments"][0]
     entradas = _extraer_campos(doc)
 
-    # Nombre del cliente: tipo estandar de Textract, confiable en general
-    nombre = _por_tipo(entradas, "RECEIVER_NAME") or _por_tipo(entradas, "NAME")
+    # Nombre del cliente: el label explicito "Nombre o Razón Social" es mas
+    # confiable que el Type de Textract en boletas tipo talonario, donde vimos
+    # que NAME/RECEIVER_NAME a veces termina apuntando al vendedor.
+    nombre_label = (
+        _por_label_contiene(entradas, "razon social")
+        or _por_label_contiene(entradas, "nombre")
+    )
+    nombre_tipo = _por_tipo(entradas, "RECEIVER_NAME") or _por_tipo(entradas, "NAME")
+
+    nombre = nombre_label[0] if nombre_label else nombre_tipo
     nombre_top = nombre["top"] if nombre else None
 
     # RUC: puede haber 2 (vendedor y cliente) con el mismo label "ruc",
