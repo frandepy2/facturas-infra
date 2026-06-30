@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import unicodedata
 import urllib.error
 import urllib.request
@@ -10,6 +11,8 @@ SUPABASE_PROJECT_URL = os.environ["SUPABASE_PROJECT_URL"]
 SUPABASE_SERVICE_ROLE_KEY = os.environ["SUPABASE_SERVICE_ROLE_KEY"]
 
 textract = boto3.client("textract")
+
+RE_FACTURA_NRO = re.compile(r"\b\d{3}-\d{3}-\d{7}\b")
 
 
 def _normalizar(texto):
@@ -62,13 +65,34 @@ def _por_label_contiene(entradas, substring):
     return [e for e in entradas if e["label"] and substring in e["label"]]
 
 
+def _buscar_factura_nro_por_texto(bucket, key):
+    """Fallback cuando Textract no etiquetó el número de factura como
+    SummaryField (pasa en talonarios donde el numero esta pegado al
+    titulo 'FACTURA' sin formato label:valor). Usamos detect_document_text
+    y buscamos el patron 3-3-7 digitos en todo el texto detectado."""
+    try:
+        resp = textract.detect_document_text(
+            Document={"S3Object": {"Bucket": bucket, "Name": key}}
+        )
+    except Exception as exc:
+        print(f"No se pudo correr detect_document_text: {exc}")
+        return None
+
+    for block in resp.get("Blocks", []):
+        if block.get("BlockType") != "LINE":
+            continue
+        texto = block.get("Text", "")
+        match = RE_FACTURA_NRO.search(texto)
+        if match:
+            return match.group(0)
+
+    return None
+
+
 def _armar_registro(user_id, bucket, key, response):
     doc = response["ExpenseDocuments"][0]
     entradas = _extraer_campos(doc)
 
-    # Nombre del cliente: el label explicito "Nombre o Razón Social" es mas
-    # confiable que el Type de Textract en boletas tipo talonario, donde vimos
-    # que NAME/RECEIVER_NAME a veces termina apuntando al vendedor.
     nombre_label = (
         _por_label_contiene(entradas, "razon social")
         or _por_label_contiene(entradas, "nombre")
@@ -78,9 +102,6 @@ def _armar_registro(user_id, bucket, key, response):
     nombre = nombre_label[0] if nombre_label else nombre_tipo
     nombre_top = nombre["top"] if nombre else None
 
-    # RUC: puede haber 2 (vendedor y cliente) con el mismo label "ruc",
-    # sin ningun otro texto que los distinga. Usamos la posicion vertical:
-    # el RUC mas cercano (en altura) al nombre del cliente es el suyo.
     rucs = _por_label_contiene(entradas, "ruc")
     ruc_cliente = ruc_vendedor = None
 
@@ -95,31 +116,39 @@ def _armar_registro(user_id, bucket, key, response):
         ruc_cliente = rucs[0]["valor"]
 
     sucursal = _por_label_contiene(entradas, "sucursal")
-    vendor_name = sucursal[0]["valor"] if sucursal else None
+    vendor_tipo = _por_tipo(entradas, "VENDOR_NAME")
+    vendor_name = (
+        sucursal[0]["valor"] if sucursal
+        else (vendor_tipo["valor"] if vendor_tipo else None)
+    )
 
     timbrado_campos = _por_label_contiene(entradas, "timbrado")
     timbrado = timbrado_campos[0]["valor"] if timbrado_campos else None
 
-    # Fecha: preferimos el LABEL explicito ("Fecha y hora...") sobre el Type
-    # de Textract, porque vimos que Textract puede confundir cual fecha es
-    # la de emision cuando el ticket tiene varias (vigencia, emision, etc.)
+    fecha_emision = _por_label_contiene(entradas, "emision")
     fecha_campos = _por_label_contiene(entradas, "fecha")
     tipo_fecha = _por_tipo(entradas, "INVOICE_RECEIPT_DATE")
     fecha = (
-        fecha_campos[0]["valor"] if fecha_campos
-        else (tipo_fecha["valor"] if tipo_fecha else None)
+        fecha_emision[0]["valor"] if fecha_emision
+        else (fecha_campos[0]["valor"] if fecha_campos
+              else (tipo_fecha["valor"] if tipo_fecha else None))
     )
 
-    # Factura: al reves que la fecha, el Type suele ser confiable aca,
-    # así que lo preferimos y solo caemos al label si Textract no lo detecto.
     tipo_factura = _por_tipo(entradas, "INVOICE_RECEIPT_ID")
     factura_campos = _por_label_contiene(entradas, "factura")
     factura_nro = (
         tipo_factura["valor"] if tipo_factura
         else (factura_campos[0]["valor"] if factura_campos else None)
     )
+    if not factura_nro:
+        factura_nro = _buscar_factura_nro_por_texto(bucket, key)
 
-    total = _por_tipo(entradas, "TOTAL")
+    total_campo = _por_tipo(entradas, "TOTAL")
+    subtotal_campo = _por_tipo(entradas, "SUBTOTAL")
+    total_valor = total_campo["valor"] if total_campo else None
+    if not total_valor and subtotal_campo:
+        total_valor = subtotal_campo["valor"]
+
     impuesto = _por_tipo(entradas, "TAX")
 
     raw_legible = {
@@ -136,7 +165,7 @@ def _armar_registro(user_id, bucket, key, response):
         "ruc_cliente": ruc_cliente,
         "timbrado": timbrado,
         "factura_nro": factura_nro,
-        "total": total["valor"] if total else None,
+        "total": total_valor,
         "monto_impuesto": impuesto["valor"] if impuesto else None,
         "fecha": fecha,
         "raw": raw_legible,
